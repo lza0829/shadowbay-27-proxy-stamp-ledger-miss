@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.db import 连接
+from app.modules import 代理戳账 as _戳账
 from app.modules.网关代理转发 import (
     口径们,
     有效态,
@@ -164,47 +165,67 @@ def 网关下发(body: 转发入):
     if body.口径 not in 口径们:
         raise HTTPException(400, f"口径须为 {口径们} 之一")
     c = 连接()
-    
-    c.execute("BEGIN IMMEDIATE")
-    设备 = c.execute("SELECT * FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone()
-    if not 设备:
-        c.rollback()
-        c.close()
-        raise HTTPException(400, "设备不在册")
-    ts = _解析钟(body.时刻)
-    登记 = _取登记(c, body.设备键, body.网关键)
-    裁 = 转发校验(
-        dict(设备), dict(登记) if 登记 else None,
-        body.网关指纹, body.端侧指纹, body.口径, ts,
-    )
-    if not 裁["valid"]:
-        令号 = "CMD-" + uuid.uuid4().hex[:10]
-        c.execute(
-            "INSERT INTO 指令廊(令号,设备键,动作,载荷,状态,凭证指纹,代理键,下发时,闭环时,说明) "
-            "VALUES(?,?,?,?,'拒令',?,?,?,?,?)",
-            (
-                令号, body.设备键, body.动作,
-                json.dumps(body.载荷, ensure_ascii=False),
-                body.端侧指纹, 裁["代理键"] or "", ts, ts,
-                f"[{body.口径}/{裁['受理侧']}] {裁['说明']}",
-            ),
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        设备 = c.execute("SELECT * FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone()
+        if not 设备:
+            c.rollback()
+            raise HTTPException(400, "设备不在册")
+        ts = _解析钟(body.时刻)
+        登记 = _取登记(c, body.设备键, body.网关键)
+        裁 = 转发校验(
+            dict(设备), dict(登记) if 登记 else None,
+            body.网关指纹, body.端侧指纹, body.口径, ts,
         )
+        if not 裁["valid"]:
+            令号 = "CMD-" + uuid.uuid4().hex[:10]
+            c.execute(
+                "INSERT INTO 指令廊(令号,设备键,动作,载荷,状态,凭证指纹,代理键,下发时,闭环时,说明) "
+                "VALUES(?,?,?,?,'拒令',?,?,?,?,?)",
+                (
+                    令号, body.设备键, body.动作,
+                    json.dumps(body.载荷, ensure_ascii=False),
+                    body.端侧指纹, 裁["代理键"] or "", ts, ts,
+                    f"[{body.口径}/{裁['受理侧']}] {裁['说明']}",
+                ),
+            )
+            c.commit()
+            return {
+                "令号": 令号, "状态": "拒令", "valid": False,
+                "受理侧": 裁["受理侧"], "代理键": 裁["代理键"],
+                "口径": body.口径, "说明": 裁["说明"],
+            }
+        令号 = "CMD-" + uuid.uuid4().hex[:10]
+        落 = 落指令(
+            c, body.设备键, body.动作, body.载荷,
+            body.端侧指纹, 裁["代理键"] or "", ts,
+            前缀说明=f"[{body.口径}/{裁['受理侧']}] {裁['说明']}",
+            令号=令号,
+        )
+        # 网关转发成功必须落代理戳：与转发回执、指令廊、设备册同票同一事务。
+        # 戳为空即回滚整票，绝不允许「成功但戳空」（半截）。
+        戳 = _戳账.落戳(
+            c, 设备键=body.设备键, 网关实例=body.网关键,
+            网关指纹=body.网关指纹, 代理键=裁["代理键"] or "",
+            令号=落["令号"], 指纹=body.端侧指纹, 绑定标记="已绑定",
+            戳时=ts, 说明=f"[{body.口径}] 网关转发成功落戳",
+        )
+        if not 戳.get("代理戳"):
+            raise RuntimeError("网关转发成功但代理戳为空，整票回滚")
+        _戳账.绑定设备(c, body.设备键, 戳)
+        _戳账.登记网关实例(c, body.网关键, ts)
         c.commit()
+        return {"valid": True, "口径": body.口径, "受理侧": 裁["受理侧"],
+                "代理键": 裁["代理键"], "戳号": 戳["戳号"],
+                "代理戳": 戳["代理戳"], "戳时": 戳["戳时"],
+                "网关实例": body.网关键, **落}
+    except HTTPException:
+        raise
+    except Exception as e:
+        c.rollback()
+        raise HTTPException(500, f"网关转发失败闭：{e}")
+    finally:
         c.close()
-        return {
-            "令号": 令号, "状态": "拒令", "valid": False,
-            "受理侧": 裁["受理侧"], "代理键": 裁["代理键"],
-            "口径": body.口径, "说明": 裁["说明"],
-        }
-    落 = 落指令(
-        c, body.设备键, body.动作, body.载荷,
-        body.端侧指纹, 裁["代理键"] or "", ts,
-        前缀说明=f"[{body.口径}/{裁['受理侧']}] {裁['说明']}",
-    )
-    c.commit()
-    c.close()
-    return {"valid": True, "口径": body.口径, "受理侧": 裁["受理侧"],
-            "代理键": 裁["代理键"], **落}
 
 
 class 演示入(BaseModel):

@@ -1,0 +1,15 @@
+{
+  "nn": "27",
+  "slug": "proxy-stamp-ledger-miss",
+  "scene": "concurrent-gateway-vs-direct",
+  "arm": "代理戳表",
+  "lanes": ["gateway_forward", "direct_write"],
+  "note": "网关与直连抢锁：每条路各落恰好一行令，同一令不得双廊行；任何戳行都不得戳空（半截）。失败闭。",
+  "expect": {
+    "每路令数": 1,
+    "总令数": 2,
+    "双廊行": 0,
+    "戳空行": 0,
+    "网关成功戳非空": true
+  }
+}

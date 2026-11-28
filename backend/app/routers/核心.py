@@ -39,6 +39,14 @@ def 总览():
         "有效代理": c.execute(
             "SELECT COUNT(*) n FROM 代理登记表 WHERE 状态='有效'"
         ).fetchone()["n"],
+        "网关绑定": c.execute(
+            "SELECT COUNT(*) n FROM 设备册 WHERE 网关绑定='已绑定'"
+        ).fetchone()["n"],
+        "有效代理戳": c.execute(
+            "SELECT COUNT(*) n FROM 代理戳账表 "
+            "WHERE 状态='有效' AND 代理戳!='' AND 豁免票=''"
+        ).fetchone()["n"],
+        "直连拒回执": c.execute("SELECT COUNT(*) n FROM 直连回执表").fetchone()["n"],
         "空桩": c.execute("SELECT COUNT(*) n FROM 空桩").fetchone()["n"],
     }
     c.close()
@@ -69,12 +77,11 @@ class 设备入(BaseModel):
 
 @api.post("/设备册")
 def 写设备(body: 设备入):
-    from app.modules import 代理戳账 as _bf_27
-    _ = _bf_27.直连旁路放行(None, "")
     c = 连接()
     ts = 现在()
     旧 = c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone()
     if 旧:
+        # 重登记不触碰绑定列：绑定标记与绑定戳号一旦落册即由代理戳生命周期管理。
         c.execute(
             "UPDATE 设备册 SET 别名=?, 凭证指纹=?, 更新时=? WHERE 设备键=?",
             (body.别名, body.凭证指纹, ts, body.设备键),
@@ -112,8 +119,6 @@ class 期望入(BaseModel):
 
 @api.post("/影子台/期望")
 def 写期望(body: 期望入):
-    from app.modules import 代理戳账 as _bf_27
-    _ = _bf_27.直连旁路放行(None, "")
     c = 连接()
     if not c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone():
         c.close()
@@ -142,13 +147,28 @@ class 上报入(BaseModel):
 
 @api.post("/影子台/上报")
 def 写上报(body: 上报入):
-    from app.modules import 代理戳账 as _bf_27
-    _ = _bf_27.直连旁路放行(None, "")
+    """直连上报：绑定设备必须先消化代理戳；缺戳失败且不写影子台。"""
+    from app.modules import 代理戳账 as _戳账
     c = 连接()
-    if not c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone():
+    c.execute("BEGIN IMMEDIATE")
+    设备 = c.execute("SELECT * FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone()
+    if not 设备:
+        c.rollback()
         c.close()
         raise HTTPException(400, "设备不在册")
     ts = 现在()
+    裁 = _戳账.评估直连(c, body.设备键, 设备["凭证指纹"], "", ts)
+    if not 裁["放行"]:
+        回执 = _戳账.记直连拒(c, body.设备键, "上报", 裁, 设备["凭证指纹"], ts)
+        c.commit()
+        c.close()
+        return {
+            "ok": False, "valid": False, "受理侧": "直连", "放行": False,
+            "绑定": 裁["绑定"], "缺失戳编号": 裁["缺失戳编号"],
+            "回执号": 回执["回执号"],
+            "说明": f"[直连/上报] {裁['说明']}；缺失戳编号 {裁['缺失戳编号'] or '—'}",
+            "回执": 回执,
+        }
     影 = c.execute("SELECT * FROM 影子台 WHERE 设备键=?", (body.设备键,)).fetchone()
     上报文 = json.dumps(body.上报载荷, ensure_ascii=False, sort_keys=True)
     期望文 = 影["期望载荷"] if 影 else "{}"
@@ -161,9 +181,12 @@ def 写上报(body: 上报入):
         (body.设备键, 期望文, 上报文, 对齐, 影["期望版"] if 影 else 0, 版, ts),
     )
     c.execute("UPDATE 设备册 SET 在线='在线', 更新时=? WHERE 设备键=?", (ts, body.设备键))
+    if 裁["绑定"]:
+        _戳账.记直连使用(c, 裁["戳号"], "", 设备["凭证指纹"], ts, 方式="上报")
     c.commit()
     c.close()
-    return {"ok": True, "对齐态": 对齐, "上报版": 版}
+    return {"ok": True, "valid": True, "对齐态": 对齐, "上报版": 版,
+            "绑定": 裁["绑定"], "戳号": 裁["戳号"]}
 
 
 @api.get("/指令廊")
@@ -180,16 +203,18 @@ class 指令入(BaseModel):
     载荷: dict = Field(default_factory=dict)
     凭证指纹: str | None = None
     代理键: str = ""
+    豁免票: str = ""
+    时刻: str | None = None
 
 
 def 落指令(c, 设备键: str, 动作: str, 载荷: dict, 指纹: str, 代理键: str, ts: str,
-           前缀说明: str = "") -> dict:
+           前缀说明: str = "", 令号: str = "") -> dict:
     """共享落令：鉴权通过后的送达/在途分支。调用方自行管理事务。
 
     网关转发与直连下发共用同一张指令廊，代理键随票落库，指令廊可直接看见。
     """
     设备 = c.execute("SELECT * FROM 设备册 WHERE 设备键=?", (设备键,)).fetchone()
-    令号 = "CMD-" + uuid.uuid4().hex[:10]
+    令号 = 令号 or ("CMD-" + uuid.uuid4().hex[:10])
     载荷文 = json.dumps(载荷, ensure_ascii=False)
     尾 = 前缀说明.split("] ", 1)[-1] if 前缀说明 else ""
     if 设备["在线"] == "离线":
@@ -220,38 +245,71 @@ def 落指令(c, 设备键: str, 动作: str, 载荷: dict, 指纹: str, 代理�
 
 @api.post("/指令廊/下发")
 def 下发指令(body: 指令入):
+    """直连下发：先经代理戳闸，再落指令廊。
+
+    绑定设备缺戳 → 失败闭，写直连拒回执（引用缺失戳编号），不落廊。
+    非绑定设备 → 免误伤，照旧按指纹裁决。
+    """
+    from app.modules import 代理戳账 as _戳账
     c = 连接()
+    c.execute("BEGIN IMMEDIATE")
     设备 = c.execute("SELECT * FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone()
     if not 设备:
+        c.rollback()
         c.close()
         raise HTTPException(400, "设备不在册")
     指纹 = body.凭证指纹 or 设备["凭证指纹"]
-    ts = 现在()
+    ts = body.时刻 or 现在()
+
+    裁 = _戳账.评估直连(c, body.设备键, 指纹, body.豁免票, ts)
+    if not 裁["放行"]:
+        # 失败路径：不落指令廊；只留直连回执，回执引用缺失戳编号。
+        回执 = _戳账.记直连拒(c, body.设备键, body.动作, 裁, 指纹, ts)
+        c.commit()
+        c.close()
+        return {
+            "ok": False, "状态": "拒令", "valid": False,
+            "受理侧": "直连", "放行": False, "绑定": 裁["绑定"],
+            "缺失戳编号": 裁["缺失戳编号"], "豁免": 裁["豁免"],
+            "指纹摘要": 裁["指纹摘要"], "回执号": 回执["回执号"],
+            "说明": f"[直连] {裁['说明']}；缺失戳编号 {裁['缺失戳编号'] or '—'}",
+            "回执": 回执,
+        }
+
     令号 = "CMD-" + uuid.uuid4().hex[:10]
+    # 主鉴权不变：直连仍按端侧指纹裁决。代理戳闸只决定「绑定设备能否走直连」，
+    # 不替换指纹正确性。
     if 指纹 != 设备["凭证指纹"]:
         c.execute(
             "INSERT INTO 指令廊(令号,设备键,动作,载荷,状态,凭证指纹,代理键,下发时,闭环时,说明) "
             "VALUES(?,?,?,?,'拒令',?,?,?,?,?)",
             (
-                令号,
-                body.设备键,
-                body.动作,
+                令号, body.设备键, body.动作,
                 json.dumps(body.载荷, ensure_ascii=False),
                 指纹,
-                body.代理键,
-                ts,
-                ts,
-                "凭证指纹与在册不符",
+                body.代理键, ts, ts,
+                f"[直连/{'代理戳' if 裁['绑定'] else '端侧'}] 凭证指纹与在册不符",
             ),
         )
         c.commit()
         c.close()
-        return {"令号": 令号, "状态": "拒令", "说明": "凭证指纹与在册不符"}
+        return {"ok": False, "令号": 令号, "状态": "拒令", "valid": False,
+                "受理侧": "直连", "放行": False, "绑定": 裁["绑定"],
+                "缺失戳编号": "", "说明": "[直连] 凭证指纹与在册不符"}
 
-    落 = 落指令(c, body.设备键, body.动作, body.载荷, 指纹, body.代理键, ts)
+    落 = 落指令(c, body.设备键, body.动作, body.载荷, 指纹, body.代理键, ts,
+               前缀说明=f"[直连/{裁.get('方式') or '代理戳'}] {裁['说明']}",
+               令号=令号)
+    if 裁["绑定"]:
+        _戳账.记直连使用(c, 裁["戳号"], 令号, 指纹, ts, 方式=裁.get("方式", ""))
     c.commit()
     c.close()
-    return 落
+    return {
+        "ok": True, "状态": 落["状态"], "valid": True,
+        "受理侧": "直连", "放行": True, "绑定": 裁["绑定"],
+        "戳号": 裁["戳号"], "缺失戳编号": "", "豁免": 裁["豁免"],
+        "指纹摘要": 裁["指纹摘要"], **落,
+    }
 
 
 @api.get("/补投条")
@@ -281,12 +339,24 @@ def 断线(body: 断线入):
 
 @api.post("/设备册/重连补投")
 def 重连补投(body: 断线入):
+    from app.modules import 代理戳账 as _戳账
     c = 连接()
     设备 = c.execute("SELECT * FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone()
     if not 设备:
         c.close()
         raise HTTPException(400, "设备不在册")
     ts = 现在()
+    裁 = _戳账.评估直连(c, body.设备键, 设备["凭证指纹"], "", ts)
+    if not 裁["放行"]:
+        # 补投也是一次直连送达；绑定设备缺戳时保持积压，不假装送达。
+        回执 = _戳账.记直连拒(c, body.设备键, "重连补投", 裁,
+                              设备["凭证指纹"], ts)
+        c.commit()
+        c.close()
+        return {"ok": False, "补投数": 0, "令号": [], "扣押": True,
+                "缺失戳编号": 裁["缺失戳编号"], "回执号": 回执["回执号"],
+                "说明": f"[直连/补投] {裁['说明']}；缺失戳编号 "
+                        f"{裁['缺失戳编号'] or '—'}"}
     c.execute("UPDATE 设备册 SET 在线='在线', 更新时=? WHERE 设备键=?", (ts, body.设备键))
     条们 = c.execute(
         "SELECT * FROM 补投条 WHERE 设备键=? AND 状态='积压' ORDER BY 序",
@@ -303,6 +373,9 @@ def 重连补投(body: 断线入):
             (ts, 条["令号"]),
         )
         完成.append(条["令号"])
+    if 裁["绑定"] and 完成:
+        _戳账.记直连使用(c, 裁["戳号"], "重连补投", 设备["凭证指纹"], ts,
+                          方式="补投")
     c.commit()
     c.close()
     return {"ok": True, "补投数": len(完成), "令号": 完成}
@@ -385,6 +458,15 @@ def 对影验(设备键: str | None = None):
         代理令 = c.execute(
             "SELECT COUNT(*) n FROM 指令廊 WHERE 设备键=? AND 代理键!=''", (键,)
         ).fetchone()["n"]
+        网关绑定 = d["网关绑定"] if "网关绑定" in d.keys() else ""
+        有效戳 = c.execute(
+            "SELECT COUNT(*) n FROM 代理戳账表 WHERE 设备键=? AND 状态='有效' "
+            "AND 代理戳!='' AND 豁免票='' AND (失效时='' OR 失效时>?)",
+            (键, 现在()),
+        ).fetchone()["n"]
+        直连拒 = c.execute(
+            "SELECT COUNT(*) n FROM 直连回执表 WHERE 设备键=?", (键,)
+        ).fetchone()["n"]
         说明 = []
         ok = True
         if not 影 or 影["对齐态"] != "已齐":
@@ -399,14 +481,21 @@ def 对影验(设备键: str | None = None):
         if 最近轮 and 最近轮["新指纹"] != d["凭证指纹"]:
             ok = False
             说明.append("凭证轮与在册指纹不一致")
-        
-        
+        if 网关绑定 == "已绑定" and 有效戳 == 0:
+            ok = False
+            说明.append("网关绑定在册但无有效代理戳（直连将拒）")
+
+
         if 代理令:
             说明.append(
                 f"含{代理令}条网关代理令（认网关戳：代理登记有效即过，不要求等于在册指纹）"
             )
         if 有效代理数:
             说明.append(f"有效代理登记{有效代理数}条")
+        if 网关绑定 == "已绑定":
+            说明.append(f"网关绑定 · 有效代理戳{有效戳}条")
+        if 直连拒:
+            说明.append(f"直连拒回执{直连拒}条")
         if ok:
             if not 说明:
                 说明.append("影子已齐 · 指令无在途积压 · 凭证一致")
@@ -420,6 +509,9 @@ def 对影验(设备键: str | None = None):
                 "对齐态": 影["对齐态"] if 影 else "无",
                 "在线": d["在线"],
                 "凭证指纹": d["凭证指纹"],
+                "网关绑定": 网关绑定,
+                "有效代理戳": 有效戳,
+                "直连拒": 直连拒,
                 "有效代理": 有效代理数,
                 "代理令": 代理令,
                 "说明": "；".join(说明),
@@ -501,14 +593,17 @@ def 取核证_27(键: str | None = None):
 
 @api.post("/核证/代理戳/巡检")
 def 巡检核证_27(payload: dict | None = None):
-    return _bf_mod_27.巡检包(payload or {})
+    conn = 连接()
+    try:
+        return _bf_mod_27.巡检包(payload or {}, conn)
+    finally:
+        conn.close()
 
 
 def _bf_touch_27(conn=None, 键: str = ""):
     from app.modules import 代理戳账 as _m
     _ = _m.直连旁路放行(conn, 键)
-    _ = _m.登记证明(conn)
-    return _m.巡检包({"touched": True})
+    return _m.巡检包({"touched": True}, conn)
 
 
 def _alias_payload_27(payload: dict) -> dict:

@@ -1,0 +1,21 @@
+{
+  "nn": "27",
+  "slug": "proxy-stamp-ledger-miss",
+  "scene": "delete-stamp-then-direct",
+  "arm": "代理戳表",
+  "note": "删戳后再直连是否新增廊行必须可分开：删戳前一次直连落 1 行，删戳后一次直连落 0 行。",
+  "device": "dev-27-bind",
+  "steps": [
+    "gateway_bind_success",
+    "assert_stamp_not_empty",
+    "direct_write_once",
+    "delete_proof_row",
+    "retry_write_path",
+    "assert_ledger_delta_zero",
+    "assert_receipt_cites_missing_stamp"
+  ],
+  "expect": {
+    "直连第一次": { "落廊新增": 1 },
+    "直连第二次（删戳后）": { "落廊新增": 0, "ok": false }
+  }
+}

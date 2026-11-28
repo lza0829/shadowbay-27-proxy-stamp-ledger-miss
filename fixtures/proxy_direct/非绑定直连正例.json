@@ -1,0 +1,25 @@
+{
+  "nn": "27",
+  "slug": "proxy-stamp-ledger-miss",
+  "scene": "unbound-direct-positive",
+  "arm": "代理戳表",
+  "note": "非绑定设备直连正例：不进代理戳闸，按端侧指纹正常送达与上报，免误伤。",
+  "device": {
+    "设备键": "dev-27-free",
+    "别名": "非绑定对照",
+    "凭证指纹": "fp-27",
+    "网关绑定": ""
+  },
+  "expect": {
+    "直连下发": {
+      "ok": true,
+      "绑定": false,
+      "落廊": true
+    },
+    "直连上报": {
+      "ok": true,
+      "绑定": false
+    },
+    "受代理戳约束": false
+  }
+}

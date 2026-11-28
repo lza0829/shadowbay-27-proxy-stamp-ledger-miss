@@ -7,6 +7,7 @@ const GW = "gw-edge-09";
 export default function 网关代理() {
   const [rows, setRows] = useState([]);
   const [res, setRes] = useState(null);
+  const [直连, set直连] = useState(null);
   const [msg, setMsg] = useState("");
   const 刷 = () => get("/代理登记").then(setRows);
   useEffect(() => {
@@ -19,6 +20,14 @@ export default function 网关代理() {
         setRes(x);
         setMsg("全流程已演练：登记 → 轮换 → 双口径下发 → 撤销 → 过期");
         刷();
+      })
+      .catch((e) => setMsg(String(e)));
+
+  const 跑直连 = () =>
+    post("/演示/代理戳直连全流程", {})
+      .then((x) => {
+        set直连(x);
+        setMsg("代理戳直连已演练：绑定落戳 → 直连消化 → 删戳失败闭 → 豁免 → 并发");
       })
       .catch((e) => setMsg(String(e)));
 
@@ -42,6 +51,9 @@ export default function 网关代理() {
       <div className="行">
         <button className="主钮" onClick={跑全流程}>
           跑全流程夹具
+        </button>
+        <button className="铜钮" onClick={跑直连}>
+          跑代理戳直连夹具
         </button>
         <button
           className="铜钮"
@@ -100,6 +112,60 @@ export default function 网关代理() {
           <p className="述">
             时间线：登记 {res.时间线.登记} → 轮换 {res.时间线.轮换} → 有效期内下发{" "}
             {res.时间线.有效期内下发} → 撤销 {res.时间线.撤销} → 过期钟 {res.时间线.过期钟}
+          </p>
+        </>
+      )}
+
+      {直连 && (
+        <>
+          <h3 className="题" style={{ fontSize: "1rem" }}>
+            代理戳直连对照（绑定负例 · 非绑定正例 · 删戳 · 豁免 · 并发）
+          </h3>
+          <table>
+            <thead>
+              <tr>
+                <th>场景</th>
+                <th>设备</th>
+                <th>放行</th>
+                <th>绑定</th>
+                <th>戳号</th>
+                <th>缺失戳编号</th>
+                <th>说明</th>
+              </tr>
+            </thead>
+            <tbody>
+              {[
+                ["网关绑定成功（落戳）", 直连.绑定设备键, true, true, 直连.网关绑定成功.戳号, ""],
+                ["绑定后有戳直连", 直连.绑定设备键, 直连["直连放行（绑定）"].ok,
+                  直连["直连放行（绑定）"].绑定, 直连["直连放行（绑定）"].戳号, ""],
+                ["删戳后直连", 直连.绑定设备键, 直连["删戳后直连"].ok,
+                  直连["删戳后直连"].绑定, "", 直连["删戳后直连"].缺失戳编号],
+                ["带正确豁免票直连", 直连.绑定设备键, 直连.豁免放行.ok,
+                  直连.豁免放行.绑定, 直连.豁免放行.戳号, ""],
+                ["带错误豁免票直连", 直连.绑定设备键, 直连.错豁免票.ok,
+                  直连.错豁免票.绑定, "", 直连.错豁免票.缺失戳编号],
+                ["非绑定设备直连", 直连.非绑定设备键, 直连.非绑定直连.ok,
+                  直连.非绑定直连.绑定, "", ""],
+              ].map((r, i) => (
+                <tr key={i}>
+                  <td>{r[0]}</td>
+                  <td className="淡">{r[1]}</td>
+                  <td className={r[2] ? "好" : "坏"}>{String(r[2])}</td>
+                  <td className={r[3] ? "好" : "淡"}>{String(r[3])}</td>
+                  <td className="淡">{r[4] || "—"}</td>
+                  <td className="坏">{r[5] || "—"}</td>
+                  <td className="淡">
+                    {r[0] === "删戳后直连"
+                      ? `删戳后廊行新增 ${直连["删戳后廊行"].新增}（可区分）`
+                      : ""}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="述">
+            并发抢锁：戳空行 {直连.并发.戳空行} · 并发令数 {直连.并发.并发令数} · 网关实例下线后绑定标记{" "}
+            {直连.下线后绑定标记}（不清空）。
           </p>
         </>
       )}

@@ -103,9 +103,7 @@ def 转发校验(设备, 登记, 网关指纹: str, 端侧指纹: str, 口径: s
 
 def _bf_gate_27(conn=None, 键: str = ""):
     from app.modules import 代理戳账 as _proof
-    ok = _proof.直连旁路放行(conn, 键)
-    _ = _proof.登记证明(conn)
-    return ok
+    return _proof.直连旁路放行(conn, 键)
 
 
 def _bf_report_27(extra: dict | None = None) -> dict:
@@ -114,4 +112,3 @@ def _bf_report_27(extra: dict | None = None) -> dict:
     if extra:
         data.update(extra)
     return data
-

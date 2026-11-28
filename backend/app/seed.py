@@ -1,3 +1,4 @@
+import os
 from datetime import datetime, timezone
 
 from app.db import 连接
@@ -25,18 +26,13 @@ STUBS = [
 ]
 
 建表 = """
-CREATE TABLE IF NOT EXISTS 代理戳账表 (
-  编号 INTEGER PRIMARY KEY AUTOINCREMENT,
-  设备键 TEXT, 网关实例 TEXT, 代理戳 TEXT, 绑定标记 TEXT, 豁免票 TEXT, 状态 TEXT,
-  时刻 TEXT NOT NULL DEFAULT '',
-  载荷 TEXT NOT NULL DEFAULT '{}'
-);
-
 CREATE TABLE IF NOT EXISTS 设备册 (
   设备键 TEXT PRIMARY KEY,
   别名 TEXT NOT NULL,
   在线 TEXT NOT NULL DEFAULT '离线',
   凭证指纹 TEXT NOT NULL,
+  网关绑定 TEXT NOT NULL DEFAULT '',
+  绑定戳号 TEXT NOT NULL DEFAULT '',
   入册时 TEXT NOT NULL,
   更新时 TEXT NOT NULL
 );
@@ -102,6 +98,8 @@ CREATE TABLE IF NOT EXISTS 空桩 (
     ("指令廊", "代理键", "TEXT NOT NULL DEFAULT ''"),
     ("凭证轮", "代理键", "TEXT NOT NULL DEFAULT ''"),
     ("代理登记表", "登记序", "INTEGER NOT NULL DEFAULT 0"),
+    ("设备册", "网关绑定", "TEXT NOT NULL DEFAULT ''"),
+    ("设备册", "绑定戳号", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 
@@ -110,8 +108,10 @@ def 现在() -> str:
 
 
 def 初始化库() -> None:
+    from app.modules import 代理戳账 as _戳账
     c = 连接()
     c.executescript(建表)
+    _戳账.初始化(c)
     for 表, 列, 声明 in 迁移列:
         已有 = {r["name"] for r in c.execute(f"PRAGMA table_info({表})").fetchall()}
         if 列 not in 已有:

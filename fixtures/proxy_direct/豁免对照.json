@@ -1,0 +1,17 @@
+{
+  "nn": "27",
+  "slug": "proxy-stamp-ledger-miss",
+  "scene": "exemption-audit",
+  "arm": "代理戳表",
+  "note": "豁免票与绑定标记冲突时以票面审计为准；票面审计含网关实例与直连指纹摘要。",
+  "device": "dev-27-bind",
+  "豁免票": "EX-27-票",
+  "expect": {
+    "带正确豁免票直连": { "ok": true, "豁免": true },
+    "带不存在豁免票直连": { "ok": false },
+    "豁免审计": {
+      "含网关实例": true,
+      "含直连指纹摘要": true
+    }
+  }
+}
